@@ -48,7 +48,7 @@ import (
 )
 
 const (
-	p2pDialTimeout = 20 * time.Second
+	p2pDialTimeout = 30 * time.Second
 )
 
 var (
@@ -558,7 +558,12 @@ func (m *connectionManager) createP2PChannel(opts ConnectOptions, tracer *trace.
 		return fmt.Errorf("provider does not support p2p communication: %w", err)
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(m.currentCtx(), p2pDialTimeout)
+	// Keep higher-level manager cancellation so user-initiated disconnect/cancel aborts in-flight dialing promptly.
+	parentCtx := m.currentCtx()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	timeoutCtx, cancel := context.WithTimeout(parentCtx, p2pDialTimeout)
 	defer cancel()
 
 	// TODO register all handlers before channel read/write loops
