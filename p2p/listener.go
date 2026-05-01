@@ -139,6 +139,7 @@ func (m *listener) Listen(providerID identity.Identity, serviceType string, chan
 			log.Err(err).Msg("Could not handle exchange ack")
 			return
 		}
+		log.Debug().Str("peer_id", config.peerID.Address).Str("peer_public_ip", config.peerPublicIP).Int("peer_ports", len(config.peerPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Int("compatibility", config.compatibility).Msg("Provider P2P exchange ack resolved pending config")
 
 		trace := config.tracer.StartStage("Provider P2P exchange ack")
 		// Send ack in separate goroutine and start pinging.
@@ -301,6 +302,7 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 		return err
 	}
 	log.Debug().Msgf("Received consumer public key %s", peerPubKey.Hex())
+	log.Debug().Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("peer_id", peerID.Address).Str("reply_subject", msg.Reply).Msg("Provider P2P config exchange request started")
 
 	p2pConnConfig := p2pConnectConfig{
 		publicKey:    pubKey,
@@ -334,6 +336,7 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 	}
 
 	m.setPendingConfig(p2pConnConfig)
+	log.Debug().Str("peer_id", peerID.Address).Str("public_ip", p2pConnConfig.publicIP).Int("local_ports", len(p2pConnConfig.localPorts)).Int("public_ports", len(p2pConnConfig.publicPorts)).Bool("has_start", p2pConnConfig.start != nil).Msg("Provider P2P config exchange prepared pending config")
 
 	configCiphertext, err := encryptConnConfigMsg(&config, privateKey, peerPubKey)
 	if err != nil {
@@ -348,10 +351,12 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 	if err != nil {
 		return fmt.Errorf("could not pack signed message: %w", err)
 	}
+	log.Debug().Str("peer_id", peerID.Address).Str("reply_subject", msg.Reply).Int("public_ports", len(p2pConnConfig.publicPorts)).Bool("has_start", p2pConnConfig.start != nil).Msg("Provider P2P config exchange reply publishing")
 	err = m.brokerConn.Publish(msg.Reply, packedMsg)
 	if err != nil {
 		return fmt.Errorf("could not publish message via broker: %w", err)
 	}
+	log.Debug().Str("peer_id", peerID.Address).Msg("Provider P2P config exchange reply published")
 	return nil
 }
 
@@ -390,6 +395,7 @@ func (m *listener) prepareLocalPorts(id string, tracer *trace.Tracer) (string, [
 }
 
 func (m *listener) providerAckConfigExchange(msg *nats_lib.Msg) (*p2pConnectConfig, error) {
+	startedAt := time.Now()
 	signedMsg, peerID, err := unpackSignedMsg(m.verifier, msg.Data)
 	if err != nil {
 		return nil, fmt.Errorf("could not unpack signed msg: %w", err)
@@ -416,6 +422,7 @@ func (m *listener) providerAckConfigExchange(msg *nats_lib.Msg) (*p2pConnectConf
 	if err != nil {
 		return nil, fmt.Errorf("could not decrypt peer conn config: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Str("peer_id", peerID.Address).Str("peer_public_ip", peerConfig.GetPublicIP()).Int("peer_ports", len(peerConfig.GetPorts())).Bool("has_peer_url", peerConfig.GetUrl() != "").Int("compatibility", int(peerConfig.GetCompatibility())).Msg("Provider P2P config exchange ack decrypted consumer config")
 
 	return &p2pConnectConfig{
 		peerPublicIP:     peerConfig.GetPublicIP(),
@@ -447,8 +454,12 @@ func (m *listener) providerChannelHandlersReady(providerID identity.Identity, se
 		return fmt.Errorf("unable to sign p2p-channel-handlers-ready subject: %w", err)
 	}
 
-	log.Debug().Msgf("Sending handlers ready message")
-	return m.brokerConn.Publish(signedSubject, message)
+	log.Debug().Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", signedSubject).Msg("Sending handlers ready message")
+	if err := m.brokerConn.Publish(signedSubject, message); err != nil {
+		return err
+	}
+	log.Debug().Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", signedSubject).Int("data_len", len(message)).Msg("Provider P2P handlers-ready message published")
+	return nil
 }
 
 func (m *listener) pendingConfig(peerPubKey PublicKey) (p2pConnectConfig, bool) {
