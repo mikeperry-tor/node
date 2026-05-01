@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	nats_lib "github.com/nats-io/nats.go"
@@ -75,11 +76,16 @@ func ParseServerURIs(serverURIs []string) ([]*url.URL, error) {
 	return serverURLs, nil
 }
 
-func newConnection(dialer requests.DialContext, serverURIs ...string) (*ConnectionWrap, error) {
+func newConnection(dialer requests.DialContext, purpose string, serverURIs ...string) (*ConnectionWrap, error) {
+	if purpose == "" {
+		purpose = "unspecified"
+	}
+
 	return &ConnectionWrap{
 		servers: serverURIs,
 		onClose: func() {},
 		dialer:  dialer,
+		purpose: purpose,
 	}, nil
 }
 
@@ -91,6 +97,39 @@ type ConnectionWrap struct {
 
 	servers []string
 	onClose func()
+	purpose string
+
+	lastConnectedMu   sync.RWMutex
+	lastConnectedURL  string
+	lastConnectedAddr string
+}
+
+func (c *ConnectionWrap) rememberConnectedEndpoint(conn *nats_lib.Conn) {
+	if conn == nil {
+		return
+	}
+
+	url := conn.ConnectedUrlRedacted()
+	addr := conn.ConnectedAddr()
+	if url == "" && addr == "" {
+		return
+	}
+
+	c.lastConnectedMu.Lock()
+	if url != "" {
+		c.lastConnectedURL = url
+	}
+	if addr != "" {
+		c.lastConnectedAddr = addr
+	}
+	c.lastConnectedMu.Unlock()
+}
+
+func (c *ConnectionWrap) lastConnectedEndpoint() (string, string) {
+	c.lastConnectedMu.RLock()
+	defer c.lastConnectedMu.RUnlock()
+
+	return c.lastConnectedURL, c.lastConnectedAddr
 }
 
 func (c *ConnectionWrap) connectOptions() nats_lib.Options {
@@ -103,9 +142,16 @@ func (c *ConnectionWrap) connectOptions() nats_lib.Options {
 	options.RetryOnFailedConnect = true
 
 	connFields := func(e *zerolog.Event, conn *nats_lib.Conn) *zerolog.Event {
+		e = e.Str("connection_purpose", c.purpose).Int("server_count", len(c.servers))
+
+		cachedURL, cachedAddr := c.lastConnectedEndpoint()
+		e = e.Str("last_connected_url", cachedURL).Str("last_connected_addr", cachedAddr)
+
 		if conn == nil {
 			return e
 		}
+
+		c.rememberConnectedEndpoint(conn)
 
 		e = e.
 			Str("connected_url", conn.ConnectedUrlRedacted()).
@@ -134,6 +180,7 @@ func (c *ConnectionWrap) connectOptions() nats_lib.Options {
 		e.Msg("NATS: disconnected")
 	}
 	options.ReconnectedCB = func(conn *nats_lib.Conn) {
+		c.rememberConnectedEndpoint(conn)
 		connFields(log.Info(), conn).Msg("NATS: reconnected")
 	}
 
