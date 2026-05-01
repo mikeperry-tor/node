@@ -31,6 +31,10 @@ import (
 	"github.com/mysteriumnetwork/node/requests/resolver"
 )
 
+const (
+	ConnectionPurposeGlobalPersistent = "global-persistent"
+)
+
 // BrokerConnector establishes new connections to NATS servers and handles reconnects.
 type BrokerConnector struct {
 	// resolveContext specifies the resolve function for doing custom DNS lookup.
@@ -76,7 +80,17 @@ func (b *BrokerConnector) resolveServers(serverURLs []*url.URL) ([]*url.URL, err
 
 // Connect establishes a new connection to the broker(s).
 func (b *BrokerConnector) Connect(serverURLs ...*url.URL) (Connection, error) {
-	log.Debug().Msgf("Connecting to NATS servers: %v", serverURLs)
+	return b.ConnectWithPurpose(ConnectionPurposeGlobalPersistent, serverURLs...)
+}
+
+// ConnectWithPurpose establishes a new connection to the broker(s) with a
+// caller-supplied purpose tag for observability.
+func (b *BrokerConnector) ConnectWithPurpose(purpose string, serverURLs ...*url.URL) (Connection, error) {
+	if purpose == "" {
+		purpose = ConnectionPurposeGlobalPersistent
+	}
+
+	log.Debug().Str("connection_purpose", purpose).Msgf("Connecting to NATS servers: %v", serverURLs)
 
 	serverURLs, err := b.resolveServers(serverURLs)
 	if err != nil {
@@ -93,7 +107,7 @@ func (b *BrokerConnector) Connect(serverURLs ...*url.URL) (Connection, error) {
 		return nil, errors.Wrapf(err, `failed to allow NATS servers "%v" in firewall`, servers)
 	}
 
-	conn, err := newConnection(b.dialer, servers...)
+	conn, err := newConnection(b.dialer, purpose, servers...)
 	if err != nil {
 		return nil, err
 	}

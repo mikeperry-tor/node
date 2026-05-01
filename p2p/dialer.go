@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"sync"
 	"time"
 
@@ -45,6 +46,10 @@ import (
 )
 
 const maxBrokerConnectAttempts = 25
+
+type brokerConnectorWithPurpose interface {
+	ConnectWithPurpose(purpose string, serverURLs ...*url.URL) (nats.Connection, error)
+}
 
 // Dialer knows how to exchange p2p keys and encrypted configuration and creates ready to use p2p channels.
 type Dialer interface {
@@ -256,7 +261,11 @@ func (m *dialer) connect(contactDef ContactDefinition, tracer *trace.Tracer) (co
 			return nil, err
 		}
 
-		conn, err = m.broker.Connect(serverURLs...)
+		if purposeAwareConnector, ok := m.broker.(brokerConnectorWithPurpose); ok {
+			conn, err = purposeAwareConnector.ConnectWithPurpose("dial-temporary", serverURLs...)
+		} else {
+			conn, err = m.broker.Connect(serverURLs...)
+		}
 		if err != nil {
 			log.Warn().Msgf("broker connect failed - attempting again in 1sec: %s", err)
 			time.Sleep(time.Second)
