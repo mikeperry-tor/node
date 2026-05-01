@@ -20,8 +20,11 @@
 package network
 
 import (
+	"context"
 	"net"
 	"os/exec"
+	"strings"
+	"time"
 
 	"github.com/jackpal/gateway"
 )
@@ -31,8 +34,58 @@ import (
 type RoutingTable struct{}
 
 // DiscoverGateway returns system default gateway.
+// It first tries "ip route get 1.1.1.1" which correctly handles policy routing
+// tables (e.g. Docker Desktop's Linux VM puts the default route in table 1 rather
+// than the main table, so /proc/net/route — used by jackpal/gateway — has no
+// default entry).
+//
+// Why this implementation uses an "ip" subprocess:
+//
+//  1. It matches kernel policy-routing semantics (same behavior as RTM_GETROUTE)
+//     and works in Docker Desktop Linux VMs where only non-main tables have the
+//     default route.
+//  2. iproute2 is available in our Linux runtime images.
+//  3. It keeps this code dependency-light.
+//
+// Two no-subprocess alternatives are viable if we later prefer in-process
+// netlink over command invocation:
+//
+//   - github.com/vishvananda/netlink RouteGet(), which wraps RTM_GETROUTE.
+//   - A direct rtnetlink implementation (e.g. via mdlayher/netlink or
+//     jsimonetti/rtnetlink) issuing RTM_GETROUTE and parsing RTA_GATEWAY.
+//
+// Falls back to jackpal/gateway on command or parse failure.
 func (t *RoutingTable) DiscoverGateway() (net.IP, error) {
+	if gw := discoverGatewayViaRouteGet(); gw != nil {
+		return gw, nil
+	}
 	return gateway.DiscoverGateway()
+}
+
+// discoverGatewayViaRouteGet runs "ip route get 1.1.1.1" and parses the
+// "via X.X.X.X" token from the output.  Returns nil if the command fails or
+// the output cannot be parsed.
+//
+// Notes:
+// - "ip route get" follows RPDB/ip rule policy routing, not just table main.
+// - This helper is Linux-only and does not affect non-Linux platform builds.
+func discoverGatewayViaRouteGet() net.IP {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, "ip", "route", "get", "1.1.1.1").CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	fields := strings.Fields(string(out))
+	for i, f := range fields {
+		if f == "via" && i+1 < len(fields) {
+			if ip := net.ParseIP(fields[i+1]); ip != nil {
+				return ip
+			}
+		}
+	}
+	return nil
 }
 
 // ExcludeRule adds a single IP address to be excluded from the main tunnelled traffic.
