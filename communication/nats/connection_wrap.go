@@ -27,6 +27,7 @@ import (
 
 	nats_lib "github.com/nats-io/nats.go"
 	"github.com/pkg/errors"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/requests"
@@ -101,9 +102,40 @@ func (c *ConnectionWrap) connectOptions() nats_lib.Options {
 	options.Timeout = 10 * time.Second
 	options.RetryOnFailedConnect = true
 
-	options.ClosedCB = func(conn *nats_lib.Conn) { log.Warn().Msg("NATS: connection closed") }
-	options.DisconnectedErrCB = func(nc *nats_lib.Conn, err error) { log.Warn().Err(err).Msg("NATS: disconnected") }
-	options.ReconnectedCB = func(nc *nats_lib.Conn) { log.Warn().Msg("NATS: reconnected") }
+	connFields := func(e *zerolog.Event, conn *nats_lib.Conn) *zerolog.Event {
+		if conn == nil {
+			return e
+		}
+
+		e = e.
+			Str("connected_url", conn.ConnectedUrlRedacted()).
+			Str("connected_addr", conn.ConnectedAddr()).
+			Bool("is_reconnecting", conn.IsReconnecting())
+
+		if lastErr := conn.LastError(); lastErr != nil {
+			e = e.Str("last_error", lastErr.Error())
+		}
+
+		return e
+	}
+
+	options.ClosedCB = func(conn *nats_lib.Conn) {
+		e := connFields(log.Debug(), conn)
+		if conn != nil && conn.LastError() != nil {
+			e = connFields(log.Warn(), conn)
+		}
+		e.Msg("NATS: connection closed")
+	}
+	options.DisconnectedErrCB = func(conn *nats_lib.Conn, err error) {
+		e := connFields(log.Debug(), conn)
+		if err != nil {
+			e = connFields(log.Warn(), conn).Err(err)
+		}
+		e.Msg("NATS: disconnected")
+	}
+	options.ReconnectedCB = func(conn *nats_lib.Conn) {
+		connFields(log.Info(), conn).Msg("NATS: reconnected")
+	}
 
 	if c.dialer != nil {
 		options.CustomDialer = &dialer{c.dialer}
