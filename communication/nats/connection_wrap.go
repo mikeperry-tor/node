@@ -107,6 +107,34 @@ func (c *ConnectionWrap) connectOptions() nats_lib.Options {
 
 	if c.dialer != nil {
 		options.CustomDialer = &dialer{c.dialer}
+		// Skip the NATS library's own host lookup so that all DNS resolution
+		// goes through the SwarmDialer / BrokerConnector pipeline instead.
+		//
+		// Why this is needed:
+		//
+		// BrokerConnector.resolveServers() pre-expands broker hostnames to IPs
+		// before the initial Connect(), so the initial connection is usually fine
+		// either way. The danger is on *reconnects*: NATS rotates through its
+		// server list, which still contains the original hostname-form URL. When
+		// that URL is picked, createConn() (nats.go v1.31) calls
+		// net.LookupHost(hostname) with *no timeout* while holding nc.mu. Any
+		// concurrent goroutine calling RequestWithContext cannot acquire nc.mu
+		// and therefore cannot observe ctx.Done(), causing the goroutine to hang
+		// for 60-120s until the OS DNS timeout fires. In Docker host-networking
+		// and Docker Desktop environments, where the stub resolver can stall
+		// during container startup, this is reliably triggered.
+		//
+		// Why this is safe:
+		//
+		// When SkipHostLookup is true, createConn() falls back to passing the
+		// raw address to the CustomDialer unchanged. The SwarmDialer's own
+		// DialContext then receives the address, resolves it via ResolveContext
+		// (with a 10s timeout and no shared lock held), and races multiple
+		// resolved IPs in parallel. Resolution still happens — it just moves
+		// entirely into the context-aware, timeout-bounded code path that this
+		// codebase already owns. P2P, STUN, WireGuard, and NAT traversal code
+		// use entirely separate networking stacks and are unaffected.
+		options.SkipHostLookup = true
 	}
 
 	return options
