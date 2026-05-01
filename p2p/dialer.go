@@ -94,11 +94,13 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	peerReady := make(chan struct{})
 	var once sync.Once
 	_, err = brokerConn.Subscribe(channelHandlersReadySubject(providerID, serviceType), func(msg *nats_lib.Msg) {
+		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", msg.Subject).Str("reply_subject", msg.Reply).Int("data_len", len(msg.Data)).Msg("Consumer P2P dial received handlers-ready broker message")
 		defer once.Do(func() { close(peerReady) })
 		if err := m.channelHandlersReady(msg); err != nil {
-			log.Err(err).Msg("Channel handlers ready handler setup failed")
+			log.Err(err).Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P dial failed to process handlers-ready message")
 			return
 		}
+		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial processed handlers-ready message")
 	})
 	if err != nil {
 		return nil, fmt.Errorf("could not subscribe to ready subject: %w", err)
@@ -191,9 +193,10 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 
 	// Wait until provider confirms that channel handlers are ready.
 	traceAck := config.tracer.StartStage("Consumer P2P dial ack")
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial waiting for handlers-ready notification")
 	select {
 	case <-peerReady:
-		log.Debug().Msg("Received handlers ready message from provider")
+		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial unblocked by handlers-ready signal")
 	case <-ctx.Done():
 		if quicServer != nil {
 			quicServer.Close()
@@ -284,12 +287,14 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 		return nil, fmt.Errorf("could not pack signed message: %v", err)
 	}
 	requestStartedAt := time.Now()
-	exchangeMsgBrokerReply, err := m.sendSignedMsg(ctx, configExchangeSubject(providerID, serviceType), packedMsg, brokerConn)
+	requestSubject := configExchangeSubject(providerID, serviceType)
+	log.Debug().Str("subject", requestSubject).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P config exchange request started")
+	exchangeMsgBrokerReply, err := m.sendSignedMsg(ctx, requestSubject, packedMsg, brokerConn)
 	if err != nil {
 		log.Warn().Err(err).Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config exchange request failed")
 		return nil, fmt.Errorf("could not send signed message: %w", err)
 	}
-	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config exchange request finished")
+	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Int("reply_bytes", len(exchangeMsgBrokerReply)).Str("subject", requestSubject).Msg("Consumer P2P config exchange request finished")
 
 	// Parse provider response with public key and encrypted and signed connection config.
 	exchangeMsgReplySignedMsg, _, err := unpackSignedMsg(m.verifierFactory(providerID), exchangeMsgBrokerReply)
@@ -316,7 +321,7 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 	config.peerPublicIP = peerConnConfig.PublicIP
 	config.peerPorts = int32ToIntSlice(peerConnConfig.Ports)
 	config.peerURL = peerConnConfig.Url
-	log.Debug().Dur("elapsed", time.Since(startedAt)).Int("peer_ports", len(config.peerPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Msg("Consumer P2P config exchange finished")
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Str("peer_public_ip", config.peerPublicIP).Int("peer_ports", len(config.peerPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Int("compatibility", config.compatibility).Msg("Consumer P2P config exchange finished")
 	return config, nil
 }
 
@@ -350,12 +355,14 @@ func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context
 	// This is why we use broker Request method to be sure that Provider processed our given configuration.
 	// To improve speed here investigate options to reduce broker communication round trip.
 	requestStartedAt := time.Now()
-	_, err = m.sendSignedMsg(ctx, configExchangeACKSubject(providerID, serviceType), packedMsg, brokerConn)
+	ackSubject := configExchangeACKSubject(providerID, serviceType)
+	log.Debug().Str("subject", ackSubject).Str("provider_id", providerID.Address).Str("public_ip", config.publicIP).Int("public_ports", len(config.publicPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Int("compatibility", compat.Compatibility).Msg("Consumer P2P config ack request started")
+	_, err = m.sendSignedMsg(ctx, ackSubject, packedMsg, brokerConn)
 	if err != nil {
 		log.Warn().Err(err).Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config ack request failed")
 		return fmt.Errorf("could not send signed msg: %v", err)
 	}
-	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config ack request finished")
+	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Str("subject", ackSubject).Msg("Consumer P2P config ack request finished")
 	log.Debug().Dur("elapsed", time.Since(startedAt)).Msg("Consumer P2P exchange ack finished")
 
 	return nil
@@ -458,13 +465,18 @@ func (m *dialer) sendSignedMsg(ctx context.Context, subject string, msg []byte, 
 }
 
 func (m *dialer) channelHandlersReady(msg *nats_lib.Msg) error {
+	log.Debug().Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P handlers-ready decode started")
 	var handlersReady pb.P2PChannelHandlersReady
 	if err := proto.Unmarshal(msg.Data, &handlersReady); err != nil {
+		log.Warn().Err(err).Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P handlers-ready decode failed")
 		return fmt.Errorf("failed to unmarshal handlers ready message: %w", err)
 	}
+	log.Debug().Str("subject", msg.Subject).Str("value", handlersReady.Value).Msg("Consumer P2P handlers-ready decoded")
 	if handlersReady.Value != "HANDLERS READY" {
+		log.Warn().Str("subject", msg.Subject).Str("value", handlersReady.Value).Msg("Consumer P2P handlers-ready had unexpected value")
 		return errors.New("incorrect handlers ready message value")
 	}
+	log.Debug().Str("subject", msg.Subject).Msg("Consumer P2P handlers-ready value validated")
 
 	return nil
 }
