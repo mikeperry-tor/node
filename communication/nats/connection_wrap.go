@@ -225,6 +225,8 @@ func (c *ConnectionWrap) Open() (err error) {
 	c.Conn, err = c.connectOptions().Connect()
 	if err != nil {
 		log.Warn().Err(err).Msgf("Failed to connect to NATS servers %v, will reconnect again", c.connectOptions().Servers)
+	} else {
+		c.rememberConnectedEndpoint(c.Conn)
 	}
 
 	return nil
