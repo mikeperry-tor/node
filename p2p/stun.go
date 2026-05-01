@@ -42,10 +42,13 @@ type STUNDetectionStatus struct {
 }
 
 func stunPorts(identity identity.Identity, eventBus eventbus.Publisher, localPorts ...int) (remotePorts []int) {
+	startedAt := time.Now()
 	serverList := config.GetStringSlice(config.FlagSTUNservers)
 	if len(serverList) == 0 {
+		log.Debug().Msg("STUN port discovery skipped because no STUN servers are configured")
 		return localPorts
 	}
+	log.Debug().Int("stun_servers", len(serverList)).Int("local_ports", len(localPorts)).Msg("STUN port discovery started")
 
 	m := make(map[int]int)
 
@@ -105,10 +108,13 @@ func stunPorts(identity identity.Identity, eventBus eventbus.Publisher, localPor
 		}
 	}
 
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Int("resolved_ports", len(remotePorts)).Msg("STUN port discovery finished")
+
 	return remotePorts
 }
 
 func multiServerSTUN(servers []string, p, limit int) (respPort []int) {
+	startedAt := time.Now()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: p})
 	if err != nil {
 		log.Error().Err(err).Msg("failed to listen UDP address for STUN server")
@@ -145,12 +151,15 @@ func multiServerSTUN(servers []string, p, limit int) (respPort []int) {
 		}(server)
 	}
 
-	for p := range ch {
-		respPort = append(respPort, p)
+	for resolvedPublicPort := range ch {
+		respPort = append(respPort, resolvedPublicPort)
 		if len(respPort) == limit {
+			log.Debug().Int("local_port", p).Int("resolved_public_port", resolvedPublicPort).Dur("elapsed", time.Since(startedAt)).Int("responses", len(respPort)).Msg("STUN server lookup reached response limit")
 			return respPort
 		}
 	}
+
+	log.Debug().Int("local_port", p).Dur("elapsed", time.Since(startedAt)).Int("responses", len(respPort)).Msg("STUN server lookup finished")
 
 	return respPort
 }

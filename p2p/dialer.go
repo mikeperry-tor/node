@@ -85,8 +85,10 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	// Send initial exchange with signed consumer public key.
 	brokerConn, err := m.connect(contactDef, tracer)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial failed during broker connect")
 		return nil, fmt.Errorf("could not open broker conn: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial finished broker connect")
 	defer brokerConn.Close()
 
 	peerReady := make(chan struct{})
@@ -104,17 +106,22 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 
 	config, err = m.startConfigExchange(config, ctx, brokerConn, providerID, serviceType, consumerID)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial failed during config exchange")
 		return nil, fmt.Errorf("could not exchange config: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial finished config exchange")
 
 	if config.compatibility < 2 {
 		return nil, fmt.Errorf("peer using compatibility version lower than 2: %d", config.compatibility)
 	}
 
 	if serviceType != "openvpn" && serviceType != "quic_scraping" { // OpenVPN does this automatically, we don't need to perform it manually, QUIC don't need this.
+		excludeStartedAt := time.Now()
 		if err := router.ExcludeIP(net.ParseIP(config.peerIP())); err != nil {
+			log.Warn().Err(err).Dur("elapsed", time.Since(excludeStartedAt)).Msg("Consumer P2P dial failed excluding peer IP from routes")
 			return nil, fmt.Errorf("failed to exclude peer IP from default routes: %w", err)
 		}
+		log.Debug().Dur("elapsed", time.Since(excludeStartedAt)).Str("peer_ip", config.peerIP()).Msg("Consumer P2P dial finished excluding peer IP from routes")
 	}
 
 	var quicServer *server.QuicServer
@@ -135,16 +142,24 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 		config.peerURL = net.JoinHostPort(node_config.GetString(node_config.FlagQUICDomain), port)
 		log.Info().Msgf("Consumer expecting provider at %s", config.peerURL)
 	} else {
+		allowStartedAt := time.Now()
 		if _, err := firewall.AllowIPAccess(config.peerPublicIP); err != nil {
+			log.Warn().Err(err).Dur("elapsed", time.Since(allowStartedAt)).Msg("Consumer P2P dial failed allowing peer IP access")
 			return nil, fmt.Errorf("could not add peer IP firewall rule: %w", err)
 		}
+		log.Debug().Dur("elapsed", time.Since(allowStartedAt)).Str("peer_public_ip", config.peerPublicIP).Msg("Consumer P2P dial finished allowing peer IP access")
 
+		prepareStartedAt := time.Now()
 		config.publicIP, config.localPorts, err = m.prepareLocalPorts(config)
 		if err != nil {
+			log.Warn().Err(err).Dur("elapsed", time.Since(prepareStartedAt)).Msg("Consumer P2P dial failed preparing local ports")
 			return nil, fmt.Errorf("could not prepare ports: %w", err)
 		}
+		log.Debug().Dur("elapsed", time.Since(prepareStartedAt)).Int("local_ports", len(config.localPorts)).Msg("Consumer P2P dial finished preparing local ports")
 
+		stunStartedAt := time.Now()
 		config.publicPorts = stunPorts(consumerID, m.eventBus, config.localPorts...)
+		log.Debug().Dur("elapsed", time.Since(stunStartedAt)).Int("public_ports", len(config.publicPorts)).Msg("Consumer P2P dial finished STUN port discovery")
 	}
 
 	// Finally send consumer encrypted and signed connect config in ack message.
@@ -153,8 +168,10 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 		if quicServer != nil {
 			quicServer.Close()
 		}
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial failed during config ack")
 		return nil, fmt.Errorf("could not ack config: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial finished config ack")
 
 	dial := m.dialPinger
 	if len(config.peerURL) > 0 {
@@ -167,8 +184,10 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 		if quicServer != nil {
 			quicServer.Close()
 		}
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial failed during transport dial")
 		return nil, fmt.Errorf("could not dial p2p channel: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial finished transport dial")
 
 	// Wait until provider confirms that channel handlers are ready.
 	traceAck := config.tracer.StartStage("Consumer P2P dial ack")
@@ -203,10 +222,12 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 
 	if err := channel.launchReadSendLoops(); err != nil {
 		channel.Close()
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial failed launching channel loops")
 		return nil, fmt.Errorf("could not launch read send loops: %w", err)
 	}
 
 	config.tracer.EndStage(traceAck)
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Msg("Consumer P2P dial finished")
 
 	return channel, nil
 }
@@ -223,6 +244,7 @@ type communicationChannel interface {
 func (m *dialer) connect(contactDef ContactDefinition, tracer *trace.Tracer) (conn nats.Connection, err error) {
 	trace := tracer.StartStage("Consumer P2P connect")
 	defer tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	// broker connect might fail due to reconfiguration of network routes in progress
 	for i := 0; i < maxBrokerConnectAttempts; i++ {
@@ -237,6 +259,7 @@ func (m *dialer) connect(contactDef ContactDefinition, tracer *trace.Tracer) (co
 			time.Sleep(time.Second)
 			continue
 		}
+		log.Debug().Int("attempt", i+1).Dur("elapsed", time.Since(startedAt)).Msg("Consumer P2P broker connect succeeded")
 		break
 	}
 	return conn, err
@@ -245,6 +268,7 @@ func (m *dialer) connect(contactDef ContactDefinition, tracer *trace.Tracer) (co
 func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Context, brokerConn nats.Connection, providerID identity.Identity, serviceType string, consumerID identity.Identity) (*p2pConnectConfig, error) {
 	trace := config.tracer.StartStage("Consumer P2P exchange")
 	defer config.tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	pubKey, privateKey, err := GenerateKey()
 	if err != nil {
@@ -259,10 +283,13 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 	if err != nil {
 		return nil, fmt.Errorf("could not pack signed message: %v", err)
 	}
+	requestStartedAt := time.Now()
 	exchangeMsgBrokerReply, err := m.sendSignedMsg(ctx, configExchangeSubject(providerID, serviceType), packedMsg, brokerConn)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config exchange request failed")
 		return nil, fmt.Errorf("could not send signed message: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config exchange request finished")
 
 	// Parse provider response with public key and encrypted and signed connection config.
 	exchangeMsgReplySignedMsg, _, err := unpackSignedMsg(m.verifierFactory(providerID), exchangeMsgBrokerReply)
@@ -289,12 +316,14 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 	config.peerPublicIP = peerConnConfig.PublicIP
 	config.peerPorts = int32ToIntSlice(peerConnConfig.Ports)
 	config.peerURL = peerConnConfig.Url
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Int("peer_ports", len(config.peerPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Msg("Consumer P2P config exchange finished")
 	return config, nil
 }
 
 func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context, brokerConn nats.Connection, providerID identity.Identity, serviceType string, consumerID identity.Identity) error {
 	trace := config.tracer.StartStage("Consumer P2P exchange ack")
 	defer config.tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	connConfig := &pb.P2PConnectConfig{
 		PublicIP:      config.publicIP,
@@ -320,10 +349,14 @@ func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context
 	//  until provider receives consumer config ( IP, ports ) and starts pinging Consumer first.
 	// This is why we use broker Request method to be sure that Provider processed our given configuration.
 	// To improve speed here investigate options to reduce broker communication round trip.
+	requestStartedAt := time.Now()
 	_, err = m.sendSignedMsg(ctx, configExchangeACKSubject(providerID, serviceType), packedMsg, brokerConn)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config ack request failed")
 		return fmt.Errorf("could not send signed msg: %v", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(requestStartedAt)).Msg("Consumer P2P config ack request finished")
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Msg("Consumer P2P exchange ack finished")
 
 	return nil
 }
@@ -331,17 +364,25 @@ func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context
 func (m *dialer) prepareLocalPorts(config *p2pConnectConfig) (string, []int, error) {
 	trace := config.tracer.StartStage("Consumer P2P exchange (ports)")
 	defer config.tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	// Finally send consumer encrypted and signed connect config in ack message.
+	publicIPStartedAt := time.Now()
 	publicIP, err := m.ipResolver.GetPublicIP()
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(publicIPStartedAt)).Msg("Consumer P2P public IP lookup failed")
 		return "", nil, fmt.Errorf("could not get public IP: %v", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(publicIPStartedAt)).Str("public_ip", publicIP).Msg("Consumer P2P public IP lookup finished")
 
+	acquireStartedAt := time.Now()
 	localPorts, err := acquireLocalPorts(m.portPool, len(config.peerPorts))
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(acquireStartedAt)).Msg("Consumer P2P local port allocation failed")
 		return publicIP, nil, fmt.Errorf("could not acquire local ports: %v", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(acquireStartedAt)).Int("local_ports", len(localPorts)).Msg("Consumer P2P local port allocation finished")
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Msg("Consumer P2P exchange (ports) finished")
 
 	return publicIP, localPorts, nil
 }
@@ -391,6 +432,7 @@ func (m *dialer) dialQUIC(quicServer *server.QuicServer) func(ctx context.Contex
 func (m *dialer) dialPinger(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
 	trace := config.tracer.StartStage("Consumer P2P dial (pinger)")
 	defer config.tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	if _, err := firewall.AllowIPAccess(config.peerPublicIP); err != nil {
 		return nil, nil, fmt.Errorf("could not add peer IP firewall rule: %w", err)
@@ -400,8 +442,10 @@ func (m *dialer) dialPinger(ctx context.Context, providerID identity.Identity, c
 	log.Debug().Msgf("Pinging provider %s  using ports %v:%v", providerID.Address, config.localPorts, config.peerPorts)
 	conns, err := m.consumerPinger.PingProviderPeer(ctx, ip, config.peerIP(), config.localPorts, config.peerPorts, consumerInitialTTL, requiredConnCount)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(startedAt)).Msg("Consumer P2P pinger dial failed")
 		return nil, nil, fmt.Errorf("could not ping peer: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Int("connections", len(conns)).Msg("Consumer P2P pinger dial finished")
 	return conns[0], conns[1], nil
 }
 

@@ -396,8 +396,24 @@ func (manager *SessionManager) keepAliveLoop(sess *Session, channel p2p.Channel)
 		case <-sess.Done():
 			return
 		case <-time.After(manager.config.KeepAlive.SendInterval):
+			localAddr, remoteAddr := p2p.ChannelEndpoints(channel)
+			attemptStarted := time.Now()
+			log.Debug().Msgf(
+				"Sending provider p2p keepalive ping. SessionID=%s local=%s remote=%s timeout=%s",
+				sess.ID,
+				localAddr,
+				remoteAddr,
+				manager.config.KeepAlive.SendTimeout,
+			)
+
 			if err := manager.sendKeepAlivePing(channel, sess.ID); err != nil {
-				log.Err(err).Msgf("Failed to send p2p keepalive ping. SessionID=%s", sess.ID)
+				log.Err(err).Msgf(
+					"Failed to send p2p keepalive ping. SessionID=%s elapsed=%s local=%s remote=%s",
+					sess.ID,
+					time.Since(attemptStarted),
+					localAddr,
+					remoteAddr,
+				)
 				errCount++
 				if errCount == manager.config.KeepAlive.MaxSendErrCount {
 					log.Error().Msgf("Max p2p keepalive err count reached, closing SessionID=%s", sess.ID)
@@ -405,6 +421,13 @@ func (manager *SessionManager) keepAliveLoop(sess *Session, channel p2p.Channel)
 					return
 				}
 			} else {
+				log.Debug().Msgf(
+					"Provider p2p keepalive ping acknowledged. SessionID=%s elapsed=%s local=%s remote=%s",
+					sess.ID,
+					time.Since(attemptStarted),
+					localAddr,
+					remoteAddr,
+				)
 				errCount = 0
 			}
 		}

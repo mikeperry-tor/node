@@ -282,19 +282,37 @@ func (m *connectionManager) Connect(consumerID identity.Identity, hermesID commo
 		return err
 	}
 
+	sessionInitStartedAt := time.Now()
 	sessionID, err = m.initSession(tracer, prc)
+	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(sessionInitStartedAt)).Msg("Connect stage failed: session initialization")
+	} else {
+		log.Debug().Dur("elapsed", time.Since(sessionInitStartedAt)).Msg("Connect stage finished: session initialization")
+	}
 	if err != nil {
 		return err
 	}
 
 	originalPublicIP := m.getPublicIP()
 
+	startConnectionStartedAt := time.Now()
 	err = m.startConnection(m.currentCtx(), m.activeConnection, m.activeConnection.Start, m.connectOptions, tracer)
+	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(startConnectionStartedAt)).Msg("Connect stage failed: start connection")
+	} else {
+		log.Debug().Dur("elapsed", time.Since(startConnectionStartedAt)).Msg("Connect stage finished: start connection")
+	}
 	if err != nil {
 		return m.handleStartError(sessionID, err)
 	}
 
+	waitForConnectedStartedAt := time.Now()
 	err = m.waitForConnectedState(m.activeConnection.State())
+	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(waitForConnectedStartedAt)).Msg("Connect stage failed: wait for connected state")
+	} else {
+		log.Debug().Dur("elapsed", time.Since(waitForConnectedStartedAt)).Msg("Connect stage finished: wait for connected state")
+	}
 	if err != nil {
 		return m.handleStartError(sessionID, err)
 	}
@@ -552,6 +570,7 @@ func (m *connectionManager) cleanAfterDisconnect() {
 func (m *connectionManager) createP2PChannel(opts ConnectOptions, tracer *trace.Tracer) error {
 	trace := tracer.StartStage("Consumer P2P channel creation")
 	defer tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	contactDef, err := p2p.ParseContact(opts.Proposal.Contacts)
 	if err != nil {
@@ -569,8 +588,10 @@ func (m *connectionManager) createP2PChannel(opts ConnectOptions, tracer *trace.
 	// TODO register all handlers before channel read/write loops
 	channel, err := m.p2pDialer.Dial(timeoutCtx, opts.ConsumerID, identity.FromAddress(opts.Proposal.ProviderID), opts.Proposal.ServiceType, contactDef, tracer)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(startedAt)).Msg("Connect stage failed: create P2P channel")
 		return fmt.Errorf("p2p dialer failed: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Msg("Connect stage finished: create P2P channel")
 	m.addCleanupAfterDisconnect(func() error {
 		log.Trace().Msg("Cleaning: closing P2P communication channel")
 		defer log.Trace().Msg("Cleaning: P2P communication channel DONE")
@@ -597,6 +618,7 @@ func (m *connectionManager) addCleanup(fn func() error) {
 func (m *connectionManager) createP2PSession(c Connection, opts ConnectOptions, tracer *trace.Tracer, requestedPrice market.Price) (*pb.SessionResponse, error) {
 	trace := tracer.StartStage("Consumer session creation")
 	defer tracer.EndStage(trace)
+	startedAt := time.Now()
 
 	sessionCreateConfig, err := c.GetConfig()
 	if err != nil {
@@ -629,14 +651,17 @@ func (m *connectionManager) createP2PSession(c Connection, opts ConnectOptions, 
 	defer cancel()
 	res, err := m.channel.Send(ctx, p2p.TopicSessionCreate, p2p.ProtoMessage(sessionRequest))
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(startedAt)).Msg("Connect stage failed: create P2P session")
 		return nil, fmt.Errorf("could not send p2p session create request: %w", err)
 	}
 
 	var sessionResponse pb.SessionResponse
 	err = res.UnmarshalProto(&sessionResponse)
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(startedAt)).Msg("Connect stage failed: decode P2P session response")
 		return nil, fmt.Errorf("could not unmarshal session reply to proto: %w", err)
 	}
+	log.Debug().Dur("elapsed", time.Since(startedAt)).Msg("Connect stage finished: create P2P session")
 
 	channel := m.channel
 	m.acknowledge = func() {
@@ -986,9 +1011,25 @@ func (m *connectionManager) keepAliveLoop(channel p2p.Channel, sessionID session
 			log.Debug().Msgf("Stopping p2p keepalive: %v", m.currentCtx().Err())
 			return
 		case <-time.After(m.config.KeepAlive.SendInterval):
+			localAddr, remoteAddr := p2p.ChannelEndpoints(channel)
+			attemptStarted := time.Now()
+			log.Debug().Msgf(
+				"Sending p2p keepalive ping. SessionID=%s local=%s remote=%s timeout=%s",
+				sessionID,
+				localAddr,
+				remoteAddr,
+				m.config.KeepAlive.SendTimeout,
+			)
+
 			ctx, cancel := context.WithTimeout(context.Background(), m.config.KeepAlive.SendTimeout)
 			if err := m.sendKeepAlivePing(ctx, channel, sessionID); err != nil {
-				log.Err(err).Msgf("Failed to send p2p keepalive ping. SessionID=%s", sessionID)
+				log.Err(err).Msgf(
+					"Failed to send p2p keepalive ping. SessionID=%s elapsed=%s local=%s remote=%s",
+					sessionID,
+					time.Since(attemptStarted),
+					localAddr,
+					remoteAddr,
+				)
 				errCount++
 				if errCount == m.config.KeepAlive.MaxSendErrCount {
 					log.Error().Msgf("Max p2p keepalive err count reached, disconnecting. SessionID=%s", sessionID)
@@ -1001,6 +1042,13 @@ func (m *connectionManager) keepAliveLoop(channel p2p.Channel, sessionID session
 					return
 				}
 			} else {
+				log.Debug().Msgf(
+					"P2P keepalive ping acknowledged. SessionID=%s elapsed=%s local=%s remote=%s",
+					sessionID,
+					time.Since(attemptStarted),
+					localAddr,
+					remoteAddr,
+				)
 				errCount = 0
 			}
 			cancel()
