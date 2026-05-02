@@ -398,9 +398,21 @@ func (s *Sender) sendRegistrationEvent(r registry.AppEventIdentityRegistration) 
 }
 
 func (s *Sender) sendTraceEvent(stage trace.Event) {
+	if stage.ID == "" {
+		log.Debug().
+			Str("trace_stage", stage.Key).
+			Dur("trace_duration", stage.Duration).
+			Msg("Skipping trace event without session id")
+		return
+	}
+
 	session, err := s.recoverSessionContext(stage.ID)
 	if err != nil {
-		log.Warn().Err(err).Msg("Can't recover session context")
+		log.Warn().
+			Err(err).
+			Str("trace_stage", stage.Key).
+			Str("session_id", stage.ID).
+			Msg("Can't recover session context for trace event")
 		return
 	}
 
