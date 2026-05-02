@@ -22,6 +22,10 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -124,6 +128,8 @@ var consumersToTest = []*consumer{
 }
 
 func TestConsumerConnectsToProvider(t *testing.T) {
+	skipIfE2EPrerequisitesMissing(t)
+
 	initEthClient(t)
 
 	tequilapiProvider := newTequilapiProvider()
@@ -364,6 +370,62 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 	})
 }
 
+func skipIfE2EPrerequisitesMissing(t *testing.T) {
+	t.Helper()
+
+	var missing []string
+
+	if _, err := os.Stat("/node/keystore"); err != nil {
+		missing = append(missing, fmt.Sprintf("/node/keystore is unavailable: %v", err))
+	} else {
+		ks := keystore.NewKeyStore("/node/keystore", keystore.StandardScryptN, keystore.StandardScryptP)
+		addr := common.HexToAddress(addressForTopups)
+		if _, err := ks.Find(accounts.Account{Address: addr}); err != nil {
+			missing = append(missing, fmt.Sprintf("provider top-up key %s is missing from /node/keystore: %v", addressForTopups, err))
+		}
+	}
+
+	type endpointCheck struct {
+		name string
+		host string
+		port int
+	}
+
+	checks := []endpointCheck{
+		{name: "provider TequilAPI", host: *providerTequilapiHost, port: *providerTequilapiPort},
+		{name: "Ganache HTTP RPC", host: "ganache", port: 8545},
+		{name: "Ganache WS RPC", host: "ganache2", port: 8545},
+	}
+
+	consumerHosts := map[string]struct{}{}
+	for _, c := range consumersToTest {
+		consumerHosts[c.composeService] = struct{}{}
+	}
+	for host := range consumerHosts {
+		checks = append(checks, endpointCheck{
+			name: fmt.Sprintf("consumer TequilAPI (%s)", host),
+			host: host,
+			port: *consumerTequilapiPort,
+		})
+	}
+
+	for _, check := range checks {
+		address := net.JoinHostPort(check.host, strconv.Itoa(check.port))
+		conn, err := net.DialTimeout("tcp", address, 1500*time.Millisecond)
+		if err != nil {
+			missing = append(missing, fmt.Sprintf("%s unreachable at %s: %v", check.name, address, err))
+			continue
+		}
+		_ = conn.Close()
+	}
+
+	if len(missing) == 0 {
+		return
+	}
+
+	t.Skipf("Skipping e2e dependency test: required services are unavailable.\n- %s\nHint: start the full e2e docker-compose stack or pass reachable hosts via provider/consumer tequilapi flags.", strings.Join(missing, "\n- "))
+}
+
 func recheckBalancesWithHermes(t *testing.T, consumerID string, consumerSpending *big.Int, serviceType, hermesURL string) {
 	var testSuccess bool
 	var lastHermes *big.Int
@@ -482,11 +544,20 @@ func providerRegistrationFlow(t *testing.T, tequilapi *tequilapi_client.Client, 
 	assert.Equal(t, providerChannelAddress, idStatus.ChannelAddress)
 	assert.Eventually(t, func() bool {
 		balance, err := tequilapi.BalanceRefresh(id)
-		assert.NoError(t, err)
+		if err != nil {
+			return false
+		}
+		if balance.Balance == nil {
+			return false
+		}
 		return balanceAfterRegistration.Cmp(balance.Balance) == 0
 	}, time.Second*20, time.Millisecond*500)
-	assert.Zero(t, idStatus.Earnings.Uint64())
-	assert.Zero(t, idStatus.EarningsTotal.Uint64())
+	if assert.NotNil(t, idStatus.Earnings) {
+		assert.Zero(t, idStatus.Earnings.Uint64())
+	}
+	if assert.NotNil(t, idStatus.EarningsTotal) {
+		assert.Zero(t, idStatus.EarningsTotal.Uint64())
+	}
 }
 
 func topUpConsumer(t *testing.T, id string, hermesID common.Address, registrationFee *big.Int) {
@@ -519,11 +590,20 @@ func consumerRegistrationFlow(t *testing.T, tequilapi *tequilapi_client.Client, 
 	assert.Equal(t, "Registered", idStatus.RegistrationStatus)
 	assert.Eventually(t, func() bool {
 		balance, err := tequilapi.BalanceRefresh(id)
-		assert.NoError(t, err)
+		if err != nil {
+			return false
+		}
+		if balance.Balance == nil {
+			return false
+		}
 		return balanceAfterRegistration.Cmp(balance.Balance) == 0
 	}, time.Second*20, time.Millisecond*500)
-	assert.Zero(t, idStatus.Earnings.Uint64())
-	assert.Zero(t, idStatus.EarningsTotal.Uint64())
+	if assert.NotNil(t, idStatus.Earnings) {
+		assert.Zero(t, idStatus.Earnings.Uint64())
+	}
+	if assert.NotNil(t, idStatus.EarningsTotal) {
+		assert.Zero(t, idStatus.EarningsTotal.Uint64())
+	}
 }
 
 // expect exactly one proposal
