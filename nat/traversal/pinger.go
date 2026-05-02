@@ -185,6 +185,7 @@ func (p *Pinger) PingConsumerPeer(ctx context.Context, id string, remoteIP strin
 // and waits for peer to send ack with connection selected ids.
 // It returns n connections if possible or error.
 func (p *Pinger) PingProviderPeer(ctx context.Context, localIP, remoteIP string, localPorts, remotePorts []int, initialTTL int, n int) ([]*net.UDPConn, error) {
+	startedAt := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, p.pingConfig.Timeout)
 	defer cancel()
 

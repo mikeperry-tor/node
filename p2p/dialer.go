@@ -85,6 +85,7 @@ type dialer struct {
 // Dial exchanges p2p configuration via broker, performs NAT pinging if needed
 // and create p2p channel which is ready for communication.
 func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Identity, serviceType string, contactDef ContactDefinition, tracer *trace.Tracer) (Channel, error) {
+	dialStartedAt := time.Now()
 	config := &p2pConnectConfig{tracer: tracer}
 
 	// Send initial exchange with signed consumer public key.
@@ -97,17 +98,37 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	defer brokerConn.Close()
 
 	peerReady := make(chan struct{})
+	readySubject := channelHandlersReadySubject(providerID, serviceType)
+	handlersReadyMsgCount := 0
+	var firstHandlersReadyMsgElapsed time.Duration
+	lastHandlersReadyValue := ""
+	var handlersReadyMu sync.Mutex
 	var once sync.Once
-	_, err = brokerConn.Subscribe(channelHandlersReadySubject(providerID, serviceType), func(msg *nats_lib.Msg) {
+	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", readySubject).Msg("Consumer P2P dial subscribing to handlers-ready subject")
+	_, err = brokerConn.Subscribe(readySubject, func(msg *nats_lib.Msg) {
+		handlersReadyMu.Lock()
+		handlersReadyMsgCount++
+		if handlersReadyMsgCount == 1 {
+			firstHandlersReadyMsgElapsed = time.Since(dialStartedAt)
+		}
+		msgCount := handlersReadyMsgCount
+		firstMsgElapsed := firstHandlersReadyMsgElapsed
+		handlersReadyMu.Unlock()
+
 		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", msg.Subject).Str("reply_subject", msg.Reply).Int("data_len", len(msg.Data)).Msg("Consumer P2P dial received handlers-ready broker message")
-		defer once.Do(func() { close(peerReady) })
-		if err := m.channelHandlersReady(msg); err != nil {
-			log.Err(err).Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P dial failed to process handlers-ready message")
+		handlersReadyValue, err := m.channelHandlersReady(msg)
+		if err != nil {
+			log.Err(err).Dur("elapsed", time.Since(dialStartedAt)).Dur("first_handlers_ready_msg_elapsed", firstMsgElapsed).Int("handlers_ready_msg_count", msgCount).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P dial failed to process handlers-ready message")
 			return
 		}
-		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial processed handlers-ready message")
+		once.Do(func() { close(peerReady) })
+		handlersReadyMu.Lock()
+		lastHandlersReadyValue = handlersReadyValue
+		handlersReadyMu.Unlock()
+		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Dur("first_handlers_ready_msg_elapsed", firstMsgElapsed).Int("handlers_ready_msg_count", msgCount).Str("handlers_ready_value", handlersReadyValue).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial processed handlers-ready message")
 	})
 	if err != nil {
+		log.Warn().Err(err).Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("subject", readySubject).Msg("Consumer P2P dial failed subscribing to handlers-ready subject")
 		return nil, fmt.Errorf("could not subscribe to ready subject: %w", err)
 	}
 
@@ -198,11 +219,23 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 
 	// Wait until provider confirms that channel handlers are ready.
 	traceAck := config.tracer.StartStage("Consumer P2P dial ack")
+	handlersReadyWaitStartedAt := time.Now()
 	log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial waiting for handlers-ready notification")
 	select {
 	case <-peerReady:
-		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial unblocked by handlers-ready signal")
+		handlersReadyMu.Lock()
+		msgCount := handlersReadyMsgCount
+		firstMsgElapsed := firstHandlersReadyMsgElapsed
+		lastValue := lastHandlersReadyValue
+		handlersReadyMu.Unlock()
+		log.Debug().Dur("elapsed", time.Since(dialStartedAt)).Dur("wait_elapsed", time.Since(handlersReadyWaitStartedAt)).Dur("first_handlers_ready_msg_elapsed", firstMsgElapsed).Int("handlers_ready_msg_count", msgCount).Str("handlers_ready_value", lastValue).Str("provider_id", providerID.Address).Str("service_type", serviceType).Msg("Consumer P2P dial unblocked by handlers-ready signal")
 	case <-ctx.Done():
+		handlersReadyMu.Lock()
+		msgCount := handlersReadyMsgCount
+		firstMsgElapsed := firstHandlersReadyMsgElapsed
+		lastValue := lastHandlersReadyValue
+		handlersReadyMu.Unlock()
+		log.Warn().Err(ctx.Err()).Dur("elapsed", time.Since(dialStartedAt)).Dur("wait_elapsed", time.Since(handlersReadyWaitStartedAt)).Dur("first_handlers_ready_msg_elapsed", firstMsgElapsed).Int("handlers_ready_msg_count", msgCount).Str("last_handlers_ready_value", lastValue).Str("provider_id", providerID.Address).Str("service_type", serviceType).Str("peer_public_ip", config.peerPublicIP).Int("peer_ports", len(config.peerPorts)).Bool("has_peer_url", len(config.peerURL) > 0).Int("compatibility", config.compatibility).Msg("Consumer P2P dial timed out waiting for handlers ready")
 		if quicServer != nil {
 			quicServer.Close()
 		}
@@ -473,19 +506,19 @@ func (m *dialer) sendSignedMsg(ctx context.Context, subject string, msg []byte, 
 	return reply.Data, nil
 }
 
-func (m *dialer) channelHandlersReady(msg *nats_lib.Msg) error {
+func (m *dialer) channelHandlersReady(msg *nats_lib.Msg) (string, error) {
 	log.Debug().Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P handlers-ready decode started")
 	var handlersReady pb.P2PChannelHandlersReady
 	if err := proto.Unmarshal(msg.Data, &handlersReady); err != nil {
 		log.Warn().Err(err).Str("subject", msg.Subject).Int("data_len", len(msg.Data)).Msg("Consumer P2P handlers-ready decode failed")
-		return fmt.Errorf("failed to unmarshal handlers ready message: %w", err)
+		return "", fmt.Errorf("failed to unmarshal handlers ready message: %w", err)
 	}
 	log.Debug().Str("subject", msg.Subject).Str("value", handlersReady.Value).Msg("Consumer P2P handlers-ready decoded")
 	if handlersReady.Value != "HANDLERS READY" {
 		log.Warn().Str("subject", msg.Subject).Str("value", handlersReady.Value).Msg("Consumer P2P handlers-ready had unexpected value")
-		return errors.New("incorrect handlers ready message value")
+		return handlersReady.Value, errors.New("incorrect handlers ready message value")
 	}
 	log.Debug().Str("subject", msg.Subject).Msg("Consumer P2P handlers-ready value validated")
 
-	return nil
+	return handlersReady.Value, nil
 }
