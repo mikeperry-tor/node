@@ -21,13 +21,16 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/mysteriumnetwork/node/identity"
+	"github.com/mysteriumnetwork/node/trace"
 	"github.com/stretchr/testify/assert"
 )
 
 type mockEventsTransport struct {
 	sentEvent    Event
+	sendCalls    int
 	mockResponse error
 }
 
@@ -37,6 +40,7 @@ func buildMockEventsTransport(mockResponse error) *mockEventsTransport {
 
 func (transport *mockEventsTransport) SendEvent(event Event) error {
 	transport.sentEvent = event
+	transport.sendCalls++
 	return transport.mockResponse
 }
 
@@ -86,4 +90,39 @@ func TestSender_SendNATMappingFailEvent_SendsToTransport(t *testing.T) {
 	assert.Equal(t, "hole_punching", c.Stage)
 	assert.Equal(t, "id", c.ID)
 	assert.Equal(t, mockGateways, c.Gateways)
+}
+
+func TestSender_SendTraceEvent_SkipsWhenSessionIDEmpty(t *testing.T) {
+	mockTransport := buildMockEventsTransport(nil)
+	sender := NewSender(mockTransport, "test version")
+
+	sender.sendTraceEvent(trace.Event{ID: "", Key: "Consumer whole Connect", Duration: 10 * time.Millisecond})
+
+	assert.Equal(t, 0, mockTransport.sendCalls)
+}
+
+func TestSender_SendTraceEvent_SkipsWhenSessionContextUnknown(t *testing.T) {
+	mockTransport := buildMockEventsTransport(nil)
+	sender := NewSender(mockTransport, "test version")
+
+	sender.sendTraceEvent(trace.Event{ID: "session-unknown", Key: "Consumer P2P dial", Duration: time.Second})
+
+	assert.Equal(t, 0, mockTransport.sendCalls)
+}
+
+func TestSender_SendTraceEvent_SendsWhenSessionContextKnown(t *testing.T) {
+	mockTransport := buildMockEventsTransport(nil)
+	sender := NewSender(mockTransport, "test version")
+
+	sender.rememberSessionContext(sessionContext{ID: "session-1"})
+	sender.sendTraceEvent(trace.Event{ID: "session-1", Key: "Consumer P2P dial", Duration: time.Second})
+
+	assert.Equal(t, 1, mockTransport.sendCalls)
+	assert.Equal(t, traceEventName, mockTransport.sentEvent.EventName)
+
+	context, ok := mockTransport.sentEvent.Context.(sessionTraceContext)
+	assert.True(t, ok)
+	assert.Equal(t, "session-1", context.ID)
+	assert.Equal(t, "Consumer P2P dial", context.Stage)
+	assert.Equal(t, time.Second, context.Duration)
 }

@@ -92,6 +92,7 @@ type HandlerFunc func(c Context) error
 // stream is used to associate request and reply messages.
 type stream struct {
 	id    uint64
+	topic string
 	resCh chan *transportMsg
 }
 
@@ -361,6 +362,33 @@ func (c *channel) localReadLoop(tr *transport) {
 			fmt.Printf("recv from %s: %+v\n", tr.session.RemoteAddr(), msg)
 		}
 
+		if log.Debug().Enabled() {
+			localAddr, remoteAddr := c.connEndpoints()
+			log.Debug().Msgf(
+				"P2P localReadLoop decoded frame id=%d topic=%q status=%d local=%s remote=%s data_len=%d",
+				msg.id, msg.topic, msg.statusCode, localAddr, remoteAddr, len(msg.data),
+			)
+
+			if msg.topic == TopicKeepAlive {
+				log.Debug().Msgf(
+					"P2P localReadLoop received keepalive request id=%d local=%s remote=%s data_len=%d",
+					msg.id,
+					localAddr,
+					remoteAddr,
+					len(msg.data),
+				)
+			} else if keepAliveReply, ok := c.keepAliveStream(msg.id); ok {
+				log.Debug().Msgf(
+					"P2P localReadLoop decoded keepalive reply id=%d status=%d local=%s remote=%s data_len=%d",
+					keepAliveReply.id,
+					msg.statusCode,
+					localAddr,
+					remoteAddr,
+					len(msg.data),
+				)
+			}
+		}
+
 		// If message contains topic it means that peer is making a request
 		// and waits for response.
 		if msg.topic != "" {
@@ -370,6 +398,22 @@ func (c *channel) localReadLoop(tr *transport) {
 			go c.handleReply(&msg)
 		}
 	}
+}
+
+func (c *channel) keepAliveStream(streamID uint64) (*stream, bool) {
+	if streamID == 0 {
+		return nil, false
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	s, ok := c.streams[streamID]
+	if !ok || s.topic != TopicKeepAlive {
+		return nil, false
+	}
+
+	return s, true
 }
 
 // localSendLoop sends data to local proxy conn.
@@ -402,9 +446,28 @@ func (c *channel) handleReply(msg *transportMsg) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if s, ok := c.streams[msg.id]; ok {
+		if s.topic == TopicKeepAlive {
+			localAddr, remoteAddr := c.connEndpoints()
+			log.Debug().Msgf(
+				"P2P handleReply matched keepalive stream id=%d status=%d local=%s remote=%s data_len=%d",
+				msg.id,
+				msg.statusCode,
+				localAddr,
+				remoteAddr,
+				len(msg.data),
+			)
+		}
 		s.resCh <- msg
 	} else {
-		log.Warn().Msgf("Stream %d not found, message data: %s", msg.id, string(msg.data))
+		localAddr, remoteAddr := c.connEndpoints()
+		log.Warn().Msgf(
+			"Stream %d not found, status=%d local=%s remote=%s data_len=%d",
+			msg.id,
+			msg.statusCode,
+			localAddr,
+			remoteAddr,
+			len(msg.data),
+		)
 	}
 }
 
@@ -416,6 +479,16 @@ func (c *channel) handleRequest(msg *transportMsg) {
 
 	var resMsg transportMsg
 	resMsg.id = msg.id
+	if msg.topic == TopicKeepAlive {
+		localAddr, remoteAddr := c.connEndpoints()
+		log.Debug().Msgf(
+			"P2P handleRequest processing keepalive id=%d local=%s remote=%s data_len=%d",
+			msg.id,
+			localAddr,
+			remoteAddr,
+			len(msg.data),
+		)
+	}
 
 	if !ok {
 		resMsg.statusCode = statusCodeHandlerNotFoundErr
@@ -531,8 +604,19 @@ func (c *channel) Handle(topic string, handler HandlerFunc) {
 
 // sendRequest sends message to send queue and waits for response.
 func (c *channel) sendRequest(ctx context.Context, topic string, m *Message) (*Message, error) {
-	s := c.addStream()
+	s := c.addStream(topic)
 	defer c.deleteStream(s.id)
+	startedAt := time.Now()
+	if topic == TopicKeepAlive {
+		localAddr, remoteAddr := c.connEndpoints()
+		log.Debug().Msgf(
+			"P2P sendRequest queued keepalive stream id=%d local=%s remote=%s data_len=%d",
+			s.id,
+			localAddr,
+			remoteAddr,
+			len(m.Data),
+		)
+	}
 
 	// Send request.
 	c.sendQueue <- &transportMsg{id: s.id, topic: topic, data: m.Data}
@@ -540,8 +624,29 @@ func (c *channel) sendRequest(ctx context.Context, topic string, m *Message) (*M
 	// Wait for response.
 	select {
 	case <-ctx.Done():
+		if topic == TopicKeepAlive {
+			localAddr, remoteAddr := c.connEndpoints()
+			log.Warn().Msgf(
+				"P2P request timed out waiting for reply topic=%s elapsed=%s local=%s remote=%s",
+				topic,
+				time.Since(startedAt),
+				localAddr,
+				remoteAddr,
+			)
+		}
 		return nil, fmt.Errorf("timeout waiting for reply to %q: %w", topic, ErrSendTimeout)
 	case res := <-s.resCh:
+		if topic == TopicKeepAlive {
+			localAddr, remoteAddr := c.connEndpoints()
+			log.Debug().Msgf(
+				"P2P request received reply topic=%s status=%d elapsed=%s local=%s remote=%s",
+				topic,
+				res.statusCode,
+				time.Since(startedAt),
+				localAddr,
+				remoteAddr,
+			)
+		}
 		if res.statusCode != statusCodeOK {
 			if res.statusCode == statusCodePublicErr {
 				return nil, fmt.Errorf("public peer error: %s", string(res.data))
@@ -555,12 +660,12 @@ func (c *channel) sendRequest(ctx context.Context, topic string, m *Message) (*M
 	}
 }
 
-func (c *channel) addStream() *stream {
+func (c *channel) addStream(topic string) *stream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.nextStreamID++
-	s := &stream{id: c.nextStreamID, resCh: make(chan *transportMsg, 1)}
+	s := &stream{id: c.nextStreamID, topic: topic, resCh: make(chan *transportMsg, 1)}
 	c.streams[s.id] = s
 	return s
 }
@@ -577,6 +682,53 @@ func (c *channel) setTracer(tracer *trace.Tracer) {
 	defer c.mu.Unlock()
 
 	c.tracer = tracer
+}
+
+func (c *channel) connEndpoints() (string, string) {
+	c.mu.RLock()
+	tr := c.tr
+	peer := c.peer
+	c.mu.RUnlock()
+
+	if tr == nil {
+		return "unknown", "unknown"
+	}
+
+	localAddr := "unknown"
+	if tr.remoteConn != nil {
+		if addr := tr.remoteConn.LocalAddr(); addr != nil {
+			localAddr = addr.String()
+		}
+	}
+	if localAddr == "unknown" && tr.localConn != nil {
+		if addr := tr.localConn.LocalAddr(); addr != nil {
+			localAddr = addr.String()
+		}
+	}
+
+	remoteAddr := "unknown"
+	if tr.remoteConn != nil {
+		if addr := tr.remoteConn.RemoteAddr(); addr != nil {
+			remoteAddr = addr.String()
+		}
+	}
+	if remoteAddr == "unknown" && tr.localConn != nil {
+		if addr := tr.localConn.RemoteAddr(); addr != nil {
+			remoteAddr = addr.String()
+		}
+	}
+	if remoteAddr == "unknown" && tr.session != nil {
+		if addr := tr.session.RemoteAddr(); addr != nil {
+			remoteAddr = addr.String()
+		}
+	}
+	if remoteAddr == "unknown" && peer != nil {
+		if addr := peer.addr(); addr != nil {
+			remoteAddr = addr.String()
+		}
+	}
+
+	return localAddr, remoteAddr
 }
 
 func (c *channel) setServiceConn(conn ServiceConn) {

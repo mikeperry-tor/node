@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -184,6 +185,7 @@ func (p *Pinger) PingConsumerPeer(ctx context.Context, id string, remoteIP strin
 // and waits for peer to send ack with connection selected ids.
 // It returns n connections if possible or error.
 func (p *Pinger) PingProviderPeer(ctx context.Context, localIP, remoteIP string, localPorts, remotePorts []int, initialTTL int, n int) ([]*net.UDPConn, error) {
+	startedAt := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, p.pingConfig.Timeout)
 	defer cancel()
 
@@ -192,6 +194,7 @@ func (p *Pinger) PingProviderPeer(ctx context.Context, localIP, remoteIP string,
 	ch, err := p.multiPingN(ctx, localIP, remoteIP, localPorts, remotePorts, initialTTL, n)
 	if err != nil {
 		log.Err(err).Msg("Failed to ping remote peer")
+		log.Warn().Err(err).Dur("elapsed", time.Since(startedAt)).Msg("NAT pinging setup failed")
 		return nil, err
 	}
 
@@ -237,12 +240,14 @@ func (p *Pinger) PingProviderPeer(ctx context.Context, localIP, remoteIP string,
 		pings = append(pings, ping)
 		p.sendMsg(ping.conn, msgOKACK)
 		if len(pings) == n {
+			log.Debug().Dur("elapsed", time.Since(startedAt)).Int("connections", len(pings)).Msg("NAT pinging finished")
 			go drainPingResponses(pingsCh)
 			return sortedConns(pings), nil
 		}
 	}
 
 	cleanupConnections(pings)
+	log.Warn().Err(ErrTooFew).Dur("elapsed", time.Since(startedAt)).Int("connections", len(pings)).Msg("NAT pinging failed")
 	return nil, ErrTooFew
 }
 
@@ -281,7 +286,14 @@ func (p *Pinger) waitMsg(ctx context.Context, conn *net.UDPConn, msg string) err
 		n   int
 		err error
 	)
+	startedAt := time.Now()
 	buf := make([]byte, 1024)
+	remoteAddr := conn.RemoteAddr().String()
+	log.Debug().
+		Str("expected", msg).
+		Str("local_addr", conn.LocalAddr().String()).
+		Str("remote_addr", remoteAddr).
+		Msg("waitMsg waiting for NAT traversal control message")
 	// just reasonable upper boundary for receive errors to not enter infinite
 	// loop on closed socket, but still skim errors of closed port etc
 	// +1 in denominator is to avoid division by zero
@@ -289,20 +301,37 @@ func (p *Pinger) waitMsg(ctx context.Context, conn *net.UDPConn, msg string) err
 	for errCount := 0; errCount < recvErrLimit; {
 		n, err = readFromConnWithContext(ctx, conn, buf)
 		if ctx.Err() != nil {
+			log.Warn().
+				Str("expected", msg).
+				Dur("elapsed", time.Since(startedAt)).
+				Str("local_addr", conn.LocalAddr().String()).
+				Str("remote_addr", remoteAddr).
+				Msg("waitMsg context done before control message was received")
 			return ctx.Err()
 		}
 		// process returned data unconditionally as io.Reader dictates to
 		v := string(buf[:n])
 		if v == msg {
+			log.Debug().Str("expected", msg).Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", remoteAddr).Int("data_len", n).Msg("waitMsg received expected message")
 			return nil
+		}
+		if n > 0 {
+			log.Debug().
+				Str("expected", msg).
+				Str("received", payloadPreview(v)).
+				Int("data_len", n).
+				Str("local_addr", conn.LocalAddr().String()).
+				Str("remote_addr", remoteAddr).
+				Msg("waitMsg received unexpected message")
 		}
 		if err != nil {
 			errCount++
-			log.Error().Err(err).Msgf("got error in waitMsg, trying to recover. %d attempts left",
+			log.Error().Err(err).Str("expected", msg).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", remoteAddr).Msgf("got error in waitMsg, trying to recover. %d attempts left",
 				recvErrLimit-errCount)
 			continue
 		}
 	}
+	log.Warn().Str("expected", msg).Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", remoteAddr).Err(err).Msg("waitMsg exhausted receive attempts")
 	return fmt.Errorf("too many recv errors, last one: %w", err)
 }
 
@@ -378,27 +407,60 @@ func readFromUDPWithContext(ctx context.Context, conn *net.UDPConn, buf []byte) 
 
 func (p *Pinger) pingReceiver(ctx context.Context, conn *net.UDPConn) (*net.UDPAddr, error) {
 	buf := make([]byte, bufferLen)
+	startedAt := time.Now()
+	log.Debug().Str("local_addr", conn.LocalAddr().String()).Msg("pingReceiver waiting for peer packet")
 
 	for {
 		n, raddr, err := readFromUDPWithContext(ctx, conn, buf)
 		if ctx.Err() != nil {
+			log.Warn().Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Msg("pingReceiver context done before receiving peer")
 			return nil, ctx.Err()
 		}
 
 		if err != nil || n == 0 {
-			log.Debug().Err(err).Msgf("Failed to read remote peer: %s - attempting to continue", raddr)
+			remoteAddr := ""
+			if raddr != nil {
+				remoteAddr = raddr.String()
+			}
+			log.Debug().Err(err).Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", remoteAddr).Int("data_len", n).Msg("pingReceiver failed to read peer packet, continuing")
 			continue
 		}
 
 		msg := string(buf[:n])
-		log.Debug().Msgf("Remote peer data received, len: %d", n)
+		preview := payloadPreview(msg)
+		log.Debug().Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", raddr.String()).Str("message", preview).Int("data_len", n).Msg("pingReceiver received peer packet")
 
 		if msg == msgOK || strings.HasPrefix(msg, msgPing) {
+			log.Debug().Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", raddr.String()).Msg("pingReceiver accepted peer packet")
 			return raddr, nil
 		}
 
-		log.Debug().Err(err).Msgf("Unexpected message: %s - attempting to continue", msg)
+		log.Debug().Dur("elapsed", time.Since(startedAt)).Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", raddr.String()).Str("message", preview).Int("data_len", n).Msg("pingReceiver ignored unexpected peer packet")
 	}
+}
+
+func payloadPreview(payload string) string {
+	if len(payload) == 0 {
+		return ""
+	}
+
+	const maxLen = 96
+	var builder strings.Builder
+	for _, r := range payload {
+		if builder.Len() >= maxLen {
+			builder.WriteString("...")
+			break
+		}
+
+		if strconv.IsPrint(r) {
+			builder.WriteRune(r)
+			continue
+		}
+
+		builder.WriteString(fmt.Sprintf("\\x%02x", r))
+	}
+
+	return builder.String()
 }
 
 // Valid returns that this pinger is a valid pinger
@@ -448,21 +510,25 @@ func (p *Pinger) multiPingN(ctx context.Context, localIP, remoteIP string, local
 func (p *Pinger) singlePing(ctx context.Context, localIP, remoteIP string, localPort, remotePort, ttl int) (*net.UDPConn, error) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(localIP), Port: localPort})
 	if err != nil {
+		log.Warn().Err(err).Int("local_port", localPort).Str("local_ip", localIP).Msg("singlePing failed to listen on UDP socket")
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
 
 	defer conn.Close()
 
 	if err := router.ProtectUDPConn(conn); err != nil {
+		log.Warn().Err(err).Str("local_addr", conn.LocalAddr().String()).Msg("singlePing failed to protect UDP socket")
 		return nil, fmt.Errorf("failed to protect udp connection: %w", err)
 	}
 
-	log.Debug().Msgf("Local socket: %s", conn.LocalAddr())
+	log.Debug().Int("ttl", ttl).Str("local_addr", conn.LocalAddr().String()).Int("remote_port", remotePort).Str("remote_ip", remoteIP).Msg("singlePing opened local socket")
 
 	remoteAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", remoteIP, remotePort))
 	if err != nil {
+		log.Warn().Err(err).Str("remote_ip", remoteIP).Int("remote_port", remotePort).Msg("singlePing failed to resolve remote UDP address")
 		return nil, fmt.Errorf("failed to resolve remote address: %w", err)
 	}
+	log.Debug().Str("local_addr", conn.LocalAddr().String()).Str("remote_addr", remoteAddr.String()).Msg("singlePing resolved remote UDP address")
 
 	ctx1, cl := context.WithCancel(ctx)
 	go func() {
@@ -488,6 +554,7 @@ func (p *Pinger) singlePing(ctx context.Context, localIP, remoteIP string, local
 
 	if err := router.ProtectUDPConn(newConn); err != nil {
 		newConn.Close()
+		log.Warn().Err(err).Str("local_addr", newConn.LocalAddr().String()).Str("remote_addr", newConn.RemoteAddr().String()).Msg("singlePing failed to protect dialed UDP connection")
 		return nil, fmt.Errorf("failed to protect udp connection: %w", err)
 	}
 
